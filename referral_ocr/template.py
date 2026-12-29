@@ -62,17 +62,77 @@ def tesseract_ocr(image: Image.Image) -> str:
     return pytesseract.image_to_string(image, lang="deu", config="--psm 7").strip()
 
 
+# Inner corners of the four black corner marks of the form, at REFERENCE_SIZE:
+# the outer edges of the marks span (MARKS_BOX[0], MARKS_BOX[1]) to (MARKS_BOX[2], MARKS_BOX[3]).
+MARKS_BOX = (14.8, 14.9, 978.8, 690.1)
+
+
+def find_corner_marks(grey: Image.Image) -> Tuple[int, int, int, int] | None:
+    """Find the four L-shaped black corner marks and return their outer bounding box (left, top, right,
+    bottom) in pixels, or None if they are not all found (for example an image already cropped).
+
+    A mark is a dark connected shape near one image corner, roughly as wide as tall and mostly empty
+    inside its bounding box (an L, not a filled block or a line of text).
+    """
+    import cv2
+
+    a = np.asarray(grey)
+    height, width = a.shape
+    count, _, stats, _ = cv2.connectedComponentsWithStats((a < 80).astype(np.uint8), connectivity=8)
+    min_size = 0.012 * min(width, height)
+    corners = {"tl": (0, 0), "tr": (width, 0), "bl": (0, height), "br": (width, height)}
+    best: Dict[str, Tuple[float, Tuple[int, int, int, int]]] = {}
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        if w < min_size or h < min_size or not 0.6 < w / h < 1.6 or area > 0.5 * w * h:
+            continue
+        box = (x, y, x + w, y + h)
+        for name, (cx, cy) in corners.items():
+            px = x if cx == 0 else x + w
+            py = y if cy == 0 else y + h
+            distance = abs(px - cx) + abs(py - cy)
+            if distance < 0.25 * (width + height) and (name not in best or distance < best[name][0]):
+                best[name] = (distance, box)
+    if len(best) < 4:
+        return None
+    left = min(best["tl"][1][0], best["bl"][1][0])
+    top = min(best["tl"][1][1], best["tr"][1][1])
+    right = max(best["tr"][1][2], best["br"][1][2])
+    bottom = max(best["bl"][1][3], best["br"][1][3])
+    return left, top, right, bottom
+
+
 def load_form(source: str | Path | Image.Image, scale: int = SCALE) -> Image.Image:
-    """Open the scan (cropped to the form's outer border) as one channel at ``scale`` x the reference size.
+    """Open the scan as one channel, cropped to the form (via its corner marks) and scaled to ``scale`` x
+    the reference size.
 
     Colour scans use the red channel so the red form print drops out; greyscale scans stay as they are.
+    The corner marks are black, so they are found in both.
     """
     image = source if isinstance(source, Image.Image) else Image.open(source)
     if image.mode in ("RGB", "RGBA", "P", "CMYK"):
-        image = image.convert("RGB").getchannel("R")
+        rgb = image.convert("RGB")
+        marks_view, channel = rgb.convert("L"), rgb.getchannel("R")
     else:
-        image = image.convert("L")
-    return image.resize((REFERENCE_SIZE[0] * scale, REFERENCE_SIZE[1] * scale), Image.LANCZOS)
+        marks_view = channel = image.convert("L")
+    marks = find_corner_marks(marks_view)
+    if marks is not None:
+        channel = align_with(channel, marks)
+    return channel.resize((REFERENCE_SIZE[0] * scale, REFERENCE_SIZE[1] * scale), Image.LANCZOS)
+
+
+def align_with(image: Image.Image, marks: Tuple[int, int, int, int]) -> Image.Image:
+    left, top, right, bottom = marks
+    mx0, my0, mx1, my1 = MARKS_BOX
+    per_x = (right - left) / (mx1 - mx0)  # image pixels per reference pixel
+    per_y = (bottom - top) / (my1 - my0)
+    box = (
+        left - mx0 * per_x,
+        top - my0 * per_y,
+        right + (REFERENCE_SIZE[0] - mx1) * per_x,
+        bottom + (REFERENCE_SIZE[1] - my1) * per_y,
+    )
+    return image.crop(tuple(int(round(v)) for v in box))
 
 
 def binarize(image: Image.Image, margin: int = MARGIN) -> Image.Image:
