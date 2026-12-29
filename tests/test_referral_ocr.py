@@ -1,11 +1,25 @@
 import shutil
+from pathlib import Path
 
 import pytest
+from PIL import Image
 
+from referral_ocr.fill import TEST_ENTRIES
 from referral_ocr.lines import parse_lines
-from referral_ocr.sample import make_sample_form
 from referral_ocr.spelling import clean_answer, correct_term
-from referral_ocr.template import FIELD_REGIONS, REFERENCE_SIZE, crop, extract_fields, load_form
+from referral_ocr.template import FIELD_REGIONS, REFERENCE_SIZE, crop, extract_fields, find_corner_marks, load_form
+
+# The official KBV specimen of Muster 6 with invented test entries (see referral_ocr/fill.py)
+EXAMPLE = Path(__file__).parent.parent / "examples" / "muster6_filled.png"
+needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract not installed")
+
+
+def example():
+    return Image.open(EXAMPLE)
+
+
+def blank():
+    return Image.new("RGB", REFERENCE_SIZE, (255, 255, 255))
 
 
 # --- line approach -------------------------------------------------------------------------------
@@ -49,15 +63,40 @@ def test_forms_of_any_size_and_mode_are_scaled_to_reference():
 
 def test_blank_lines_are_not_sent_to_ocr():
     calls = []
-    fields = extract_fields(make_sample_form(), regions={"Auftrag_4": (44, 616, 657, 29)}, ocr=lambda img: calls.append(1) or "| ~")
+    fields = extract_fields(example(), regions={"Auftrag_4": (44, 616, 657, 29)}, ocr=lambda img: calls.append(1) or "| ~")
     assert fields == {"Auftrag": ""} and calls == []
 
 
 def test_extract_fields_merges_lines_with_a_fake_ocr():
     regions = {"Name": (0, 0, 10, 10), "Auftrag_1": (0, 10, 10, 10), "Auftrag_2": (0, 20, 10, 10), "Datum": (0, 30, 10, 10)}
     answers = iter(["Erika  Mustermann\n", "Cholezystektomie", "ambulant", ""])
-    fields = extract_fields(make_sample_form(), regions=regions, ocr=lambda img: next(answers), threshold=False)
+    fields = extract_fields(blank(), regions=regions, ocr=lambda img: next(answers), threshold=False)
     assert fields == {"Name": "Erika Mustermann", "Auftrag": "Cholezystektomie ambulant", "Datum": ""}
+
+
+def test_corner_marks_are_found_on_the_original_and_on_a_page_with_margins():
+    form = example()
+    marks = find_corner_marks(form.convert("L"))
+    assert marks is not None
+    page = Image.new("RGB", (int(form.width * 1.5), int(form.height * 1.5)), (255, 255, 255))
+    page.paste(form.resize((int(form.width * 1.2), int(form.height * 1.2))), (90, 120))  # larger scan, margins
+    moved = find_corner_marks(page.convert("L"))
+    expected = (90 + marks[0] * 1.2, 120 + marks[1] * 1.2, 90 + marks[2] * 1.2, 120 + marks[3] * 1.2)
+    assert moved == pytest.approx(expected, abs=4)
+
+
+def test_without_corner_marks_the_image_is_taken_as_cropped():
+    assert find_corner_marks(Image.new("L", (995, 707), 255)) is None
+
+
+@needs_tesseract
+def test_tesseract_reads_a_form_placed_on_a_larger_page():
+    form = example()
+    page = Image.new("RGB", (int(form.width * 1.5), int(form.height * 1.5)), (255, 255, 255))
+    page.paste(form.resize((int(form.width * 1.2), int(form.height * 1.2))), (90, 120))
+    fields = extract_fields(page)
+    assert fields["Versichertennummer"] == "A123456789"
+    assert fields["Auftrag"] == "Cholezystektomie"
 
 
 def test_red_form_print_drops_out_in_colour_scans():
@@ -74,22 +113,15 @@ def test_red_form_print_drops_out_in_colour_scans():
 def test_identifier_fields_keep_only_their_characters():
     regions = {"Kostenträgerkennung": (0, 0, 10, 10), "Versichertennummer": (0, 10, 10, 10)}
     answers = iter(["1083 10400 |", "a123456789."])
-    fields = extract_fields(make_sample_form(), regions=regions, ocr=lambda img: next(answers), threshold=False)
+    fields = extract_fields(blank(), regions=regions, ocr=lambda img: next(answers), threshold=False)
     assert fields == {"Kostenträgerkennung": "108310400", "Versichertennummer": "A123456789"}
 
 
-@pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract not installed")
-def test_tesseract_reads_the_synthetic_form():
-    fields = extract_fields(make_sample_form())
-    assert fields["Krankenkasse"].startswith("AOK Bay")  # Tesseract may read "rn" as "m"
-    assert fields["Geburtsdatum"] == "12.03.1985"
-    assert fields["Datum"] == "04.11.2024"
-    assert fields["Kostenträgerkennung"] == "108310400"
-    assert fields["Versichertennummer"] == "A123456789"
-    assert fields["Arzt-Nr"] == "987654301"
-    assert fields["Befund"] == "Sonographie: Gallensteine"
-    assert fields["Auftrag"] == "Cholezystektomie"
-    assert "ustermann" in fields["Name"]  # the name line is printed small; its first letter is often misread
+@needs_tesseract
+def test_tesseract_reads_every_field_of_the_original_form():
+    fields = extract_fields(example())
+    expected = {name.split("_")[0]: text for name, text in TEST_ENTRIES.items()}
+    assert {k: fields.get(k) for k in expected} == expected
 
 
 # --- spelling correction -----------------------------------------------------------------------------
